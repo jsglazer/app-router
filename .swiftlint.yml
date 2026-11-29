@@ -34,6 +34,8 @@ function_body_length:
   warning: 60
   error: 100
 
+# Doc comments are one line per paragraph (the editor soft-wraps them), so only code lines are measured.
 line_length:
   warning: 120
   error: 160
+  ignores_comments: true

@@ -1,6 +1,22 @@
 import AppKit
 import AppRouterCore
 
+/// What `AppController` needs from a target-selection popup. Abstracted so the multi-open queue (audit 20261111) can be unit-tested without putting real panels on screen.
+@MainActor
+protocol SelectionPopup: AnyObject {
+    /// Puts the popup on screen and makes it key.
+    func show()
+}
+
+/// Builds a popup for `targets` at `origin` that calls `onSelect` exactly once.
+typealias SelectionPopupFactory = @MainActor (
+    _ targets: [TargetConfig], _ origin: NSPoint, _ onSelect: @escaping (TargetConfig?) -> Void
+) -> SelectionPopup
+
+extension PopupPanel: SelectionPopup {
+    func show() { makeKeyAndOrderFront(nil) }
+}
+
 /// Cursor-aligned selector shown when two or more targets match (Decision 6). A
 /// borderless `NSPanel` subclass with `.nonactivatingPanel` — it takes keyboard focus
 /// without stealing app activation, and **all key handling is local** to the panel

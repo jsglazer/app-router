@@ -10,6 +10,8 @@ private final class MockRegistry: HandlerRegistry, @unchecked Sendable {
     var currentUTI: [String: String]
     var currentScheme: [String: String]
     var failUTIs: Set<String>
+    /// Types whose restore throws (a denied prompt, or the prior app was uninstalled).
+    var failRestores: Set<String> = []
     private(set) var setUTIs: [String] = []
     private(set) var setSchemes: [String] = []
     private(set) var restoredUTIs: [(uti: String, bundle: String)] = []
@@ -29,9 +31,11 @@ private final class MockRegistry: HandlerRegistry, @unchecked Sendable {
     }
     func setDefaultHandler(forScheme scheme: String) async throws { setSchemes.append(scheme) }
     func restoreDefaultHandler(forUTI uti: String, toBundleID bundleID: String) async throws {
+        if failRestores.contains(uti) { throw ConfigError("restore denied") }
         restoredUTIs.append((uti, bundleID))
     }
     func restoreDefaultHandler(forScheme scheme: String, toBundleID bundleID: String) async throws {
+        if failRestores.contains(scheme) { throw ConfigError("restore denied") }
         restoredSchemes.append((scheme, bundleID))
     }
 }
@@ -157,7 +161,7 @@ private final class MemoryStateStore: HandlerStateStore, @unchecked Sendable {
     }
 
     @Test func ownsPreferredTypeAndDeclaredAlternatesOnly() {
-        let owned = AppController.ownedUTIs(
+        let owned = HandlerReconciler.ownedUTIs(
             candidates: ["public.mpeg-2-transport-stream", "com.microsoft.typescript", "x.undeclared"],
             declared: ["com.microsoft.typescript"]
         )
@@ -165,9 +169,9 @@ private final class MemoryStateStore: HandlerStateStore, @unchecked Sendable {
     }
 
     @Test func neverOwnsOverBroadTypeEvenWhenPreferredOrDeclared() {
-        #expect(AppController.ownedUTIs(candidates: ["public.data"], declared: []).isEmpty)
-        #expect(AppController.ownedUTIs(candidates: ["public.text", "public.plain-text"], declared: ["public.text"]).isEmpty)
-        #expect(AppController.ownedUTIs(candidates: ["public.content", "public.json"], declared: ["public.json"]) == ["public.json"])
+        #expect(HandlerReconciler.ownedUTIs(candidates: ["public.data"], declared: []).isEmpty)
+        #expect(HandlerReconciler.ownedUTIs(candidates: ["public.text", "public.plain-text"], declared: ["public.text"]).isEmpty)
+        #expect(HandlerReconciler.ownedUTIs(candidates: ["public.content", "public.json"], declared: ["public.json"]) == ["public.json"])
     }
 
     @Test func registersPlainTextWhenConfigRoutesTxt() async {
@@ -278,5 +282,58 @@ private final class MemoryStateStore: HandlerStateStore, @unchecked Sendable {
 
         #expect(message.contains("1 handler change(s) failed or were denied: public.markdown"))
         #expect(message.contains(".rout, .tab"))
+    }
+
+    // MARK: - Restore failure keeps the record (audit 20261111, Reliability)
+
+    @Test func failedRestoreKeepsPriorHandlerRecordForRetry() async {
+        let selfID = "com.jsglazer.app-router"
+        let registry = MockRegistry(currentUTI: [jsonUTI: selfID])
+        registry.failRestores = [jsonUTI]
+        let state = MemoryStateStore()
+        state.state.utis[jsonUTI] = "com.macromates.textmate"
+        let controller = makeController(registry: registry, stateStore: state, selfID: selfID)
+
+        let first = await controller.reconcileHandlers(for: config(extensions: []))
+
+        #expect(first.restored == 0)
+        #expect(first.failedTypes == [jsonUTI])
+        // Still owned by app-router, so the record must survive: it is the only way back.
+        #expect(state.state.utis[jsonUTI] == "com.macromates.textmate")
+
+        // The next pass retries, and a successful restore finally clears the record.
+        registry.failRestores = []
+        let second = await controller.reconcileHandlers(for: config(extensions: []))
+        #expect(second.restored == 1)
+        #expect(registry.restoredUTIs.first?.bundle == "com.macromates.textmate")
+        #expect(state.state.utis[jsonUTI] == nil)
+    }
+
+    @Test func failedSchemeRestoreKeepsRecord() async {
+        let selfID = "self"
+        let registry = MockRegistry(currentScheme: ["https": selfID])
+        registry.failRestores = ["https"]
+        let state = MemoryStateStore()
+        state.state.schemes["https"] = "com.apple.Safari"
+        let controller = makeController(registry: registry, stateStore: state, selfID: selfID)
+
+        let result = await controller.reconcileHandlers(for: config(extensions: [], urls: false))
+
+        #expect(result.failedTypes == ["https"])
+        #expect(state.state.schemes["https"] == "com.apple.Safari")
+    }
+
+    @Test func recordDroppedWhenAnotherAppAlreadyOwnsTheType() async {
+        // The user switched .json to another app themselves: nothing to restore, and app-router no longer owns it, so the record goes.
+        let registry = MockRegistry(currentUTI: [jsonUTI: "com.microsoft.VSCode"])
+        let state = MemoryStateStore()
+        state.state.utis[jsonUTI] = "com.macromates.textmate"
+        let controller = makeController(registry: registry, stateStore: state, selfID: "self")
+
+        let result = await controller.reconcileHandlers(for: config(extensions: []))
+
+        #expect(result.failedTypes.isEmpty)
+        #expect(registry.restoredUTIs.isEmpty)
+        #expect(state.state.utis[jsonUTI] == nil)
     }
 }

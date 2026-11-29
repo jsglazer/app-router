@@ -17,25 +17,25 @@ public final class AppController: NSObject, NSApplicationDelegate {
     private let launcher: AppLauncher
     private let registry: HandlerRegistry
     private let stateStore: HandlerStateStore
+    private let reconciler: HandlerReconciler
+    private let makePopup: SelectionPopupFactory
     private let configURL: URL
     private let startupError: ConfigError?
     /// This app's bundle identifier (injectable for tests, where `Bundle.main` has none).
     private let selfBundleID: String?
-    /// The build-time set of document-type UTIs / URL schemes declared in `Info.plist`.
-    /// Injectable so reconciliation can be unit-tested without a real app bundle (the test
-    /// bundle's `Bundle.main` declares none).
-    private let declaredUTIsProvider: @MainActor () -> [String]
-    private let declaredSchemesProvider: @MainActor () -> [String]
     private var reloader: ConfigReloader?
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
-    private var activePanel: PopupPanel?
+    /// The popup on screen, if any. Only one is shown at a time (audit 20261111).
+    private var activePopup: SelectionPopup?
+    /// Multi-target inputs waiting for the current popup to finish. Opening several files at once used to present one popup per file, and each new popup made the previous one resign key, which cancelled it and silently dropped that file.
+    private var queuedPopups: [(targets: [TargetConfig], input: String)] = []
     /// True when this process was launched as a *duplicate* while another app-router was
     /// already resident (Update03). Such an instance routes whatever open event it was
     /// launched for, then terminates — it never installs a second menu-bar item.
     private var isTransientInstance = false
 
-    public init(
+    init(
         store: ConfigStore,
         configURL: URL,
         startupError: ConfigError? = nil,
@@ -44,7 +44,8 @@ public final class AppController: NSObject, NSApplicationDelegate {
         stateStore: HandlerStateStore? = nil,
         selfBundleID: String? = Bundle.main.bundleIdentifier,
         declaredUTIs: (@MainActor () -> [String])? = nil,
-        declaredSchemes: (@MainActor () -> [String])? = nil
+        declaredSchemes: (@MainActor () -> [String])? = nil,
+        popupFactory: SelectionPopupFactory? = nil
     ) {
         self.store = store
         self.configURL = configURL
@@ -52,10 +53,20 @@ public final class AppController: NSObject, NSApplicationDelegate {
         self.launcher = launcher
         self.registry = registry
         self.selfBundleID = selfBundleID
-        self.declaredUTIsProvider = declaredUTIs ?? { Self.infoPlistUTIs() }
-        self.declaredSchemesProvider = declaredSchemes ?? { Self.infoPlistSchemes() }
-        self.stateStore = stateStore
+        let stateStore = stateStore
             ?? FileHandlerStateStore(url: FileHandlerStateStore.defaultURL(configPath: configURL.path))
+        self.stateStore = stateStore
+        // The declared UTIs / schemes are injectable so reconciliation can be unit-tested without a real app bundle (the test bundle's `Bundle.main` declares none).
+        self.reconciler = HandlerReconciler(
+            registry: registry,
+            stateStore: stateStore,
+            selfBundleID: selfBundleID,
+            declaredUTIs: declaredUTIs ?? { Self.infoPlistUTIs() },
+            declaredSchemes: declaredSchemes ?? { Self.infoPlistSchemes() }
+        )
+        self.makePopup = popupFactory ?? { targets, origin, onSelect in
+            PopupPanel(targets: targets, at: origin, onSelect: onSelect)
+        }
     }
 
     // MARK: - Lifecycle
@@ -116,13 +127,27 @@ public final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func startHotReload() {
-        let watcher = FSFileWatcher(url: configURL)
+        let watcher = FSFileWatcher(url: configURL) { [weak self] health in
+            Task { @MainActor in self?.handleWatchHealth(health) }
+        }
         let source = FileConfigSource(url: configURL)
         let reloader = ConfigReloader(store: store, source: source, watcher: watcher) { [weak self] result in
             Task { @MainActor in self?.handleReloadResult(result) }
         }
         reloader.begin()
         self.reloader = reloader
+    }
+
+    /// Menu-bar warning while the config watcher can't see the file (audit 20261111). Recovery needs no handling here: the watcher reloads the reappeared file, and that reload result resets the status.
+    private func handleWatchHealth(_ health: WatchHealth) {
+        switch health {
+        case .watching:
+            break
+        case .waitingForFile:
+            showStatus("config.jsonc is missing. Waiting for it to reappear; the last loaded config stays active.", isError: true)
+        case .failed:
+            showStatus("Can't watch the config folder. Retrying; config changes won't apply until then.", isError: true)
+        }
     }
 
     /// Non-blocking reload feedback (audit M2): a rejected reload updates the menu-bar
@@ -160,14 +185,18 @@ public final class AppController: NSObject, NSApplicationDelegate {
     private func route(_ raw: String) {
         switch store.currentEngine.resolve(raw) {
         case .none:
-            Log.routing.notice("no route for input: \(raw, privacy: .public)")
+            Log.routing.notice("no route for input: \(raw, privacy: .private(mask: .hash))")
             NSSound.beep()
             finishTransientIfNeeded()
         case .fallback(let target, _), .single(let target, _):
             launch(target, input: raw)
             finishTransientIfNeeded()
         case .multiple(let targets, _):
-            presentPopup(targets: targets, input: raw)
+            if activePopup == nil {
+                presentPopup(targets: targets, input: raw)
+            } else {
+                queuedPopups.append((targets, raw))
+            }
         }
     }
 
@@ -197,7 +226,10 @@ public final class AppController: NSObject, NSApplicationDelegate {
             // type and we have no recorded prior handler, a bare `open` would dispatch
             // straight back to us forever. Refuse with a visible signal instead.
             if systemBundleID == nil, isSelfDefaultHandler(for: routeInput) {
-                Log.routing.error("refusing system fallback for \(input, privacy: .public): app-router is the default and no previous handler is recorded")
+                Log.routing.error("""
+                    refusing system fallback for \(input, privacy: .private(mask: .hash)): \
+                    app-router is the default and no previous handler is recorded
+                    """)
                 showStatus("No prior system handler recorded for this type; not opening to avoid a loop.", isError: true)
                 NSSound.beep()
                 return
@@ -207,7 +239,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
         let argv = TargetResolver.argv(for: target, input: input, systemHandlerBundleID: systemBundleID)
         do {
             try launcher.launch(argv: argv)
-            Log.routing.info("launched \"\(target.name, privacy: .public)\" argv: \(argv, privacy: .public)")
+            Log.routing.info("launched \"\(target.name, privacy: .public)\" argv: \(argv, privacy: .private(mask: .hash))")
         } catch {
             Log.routing.error("launch failed for \"\(target.name, privacy: .public)\": \(error.localizedDescription, privacy: .public)")
             NSSound.beep()
@@ -215,14 +247,31 @@ public final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func presentPopup(targets: [TargetConfig], input: String) {
-        let origin = NSEvent.mouseLocation
-        let panel = PopupPanel(targets: targets, at: origin) { [weak self] chosen in
-            self?.activePanel = nil
-            if let chosen { self?.launch(chosen, input: input) }
-            self?.finishTransientIfNeeded()
+        weak var shown: SelectionPopup?
+        let popup = makePopup(targets, NSEvent.mouseLocation) { [weak self] chosen in
+            self?.popupFinished(shown, chosen: chosen, input: input)
         }
-        activePanel = panel
-        panel.makeKeyAndOrderFront(nil)
+        shown = popup
+        activePopup = popup
+        popup.show()
+    }
+
+    /// A popup completed. Only the popup that is still active may clear `activePopup` (audit 20261111): a late completion from an earlier popup used to drop the only strong reference to the one on screen. The next queued input is shown on the next run-loop turn, after the finished panel has fully closed.
+    private func popupFinished(_ popup: SelectionPopup?, chosen: TargetConfig?, input: String) {
+        guard let popup, activePopup === popup else { return }
+        activePopup = nil
+        if let chosen { launch(chosen, input: input) }
+        if queuedPopups.isEmpty {
+            finishTransientIfNeeded()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.presentNextQueuedPopup() }
+        }
+    }
+
+    private func presentNextQueuedPopup() {
+        guard activePopup == nil, !queuedPopups.isEmpty else { return }
+        let next = queuedPopups.removeFirst()
+        presentPopup(targets: next.targets, input: next.input)
     }
 
     // MARK: - Single-instance lifecycle (Update03)
@@ -241,7 +290,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
     /// Terminate a transient instance once it has finished routing (no popup still open).
     /// A no-op for the resident instance and while a selection popup is on screen.
     private func finishTransientIfNeeded() {
-        guard isTransientInstance, activePanel == nil else { return }
+        guard isTransientInstance, activePopup == nil, queuedPopups.isEmpty else { return }
         Log.routing.notice("transient app-router instance done; terminating")
         NSApp.terminate(nil)
     }
@@ -254,7 +303,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
         let state = stateStore.load()
         switch input {
         case .url(let urlString):
-            guard let scheme = Self.scheme(of: urlString) else { return nil }
+            guard let scheme = URLScheme.scheme(of: urlString) else { return nil }
             return state.schemes[scheme]
         case .file(_, let ext):
             guard let type = resolvedType(forExtension: ext) else { return nil }
@@ -272,7 +321,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
         guard let selfID = selfBundleID else { return false }
         switch input {
         case .url(let urlString):
-            guard let scheme = Self.scheme(of: urlString) else { return false }
+            guard let scheme = URLScheme.scheme(of: urlString) else { return false }
             return registry.currentDefaultHandler(forScheme: scheme) == selfID
         case .file(_, let ext):
             guard let type = resolvedType(forExtension: ext) else { return false }
@@ -280,34 +329,8 @@ public final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The UTI app-router treats an extension as. More than one type can claim the same
-    /// extension (e.g. `.tex` is both `org.tug.tex` and TeXShop's `edu.uo.texshop.tex`),
-    /// and which one `UTType(filenameExtension:)` returns depends on the apps installed on
-    /// that Mac. Preferring a candidate app-router itself declares in Info.plist makes the
-    /// lookup give the same answer on every machine; otherwise the system's pick is used.
     private func resolvedType(forExtension ext: String) -> UTType? {
-        let key = ext.lowercased()
-        guard !key.isEmpty else { return nil }
-        let declared = Set(declaredUTIsProvider())
-        let candidates = Self.candidateTypes(forExtension: key)
-        return candidates.first { declared.contains($0.identifier) } ?? candidates.first
-    }
-
-    /// Every type registered for `ext`, the system's preferred one first, without duplicates.
-    private static func candidateTypes(forExtension ext: String) -> [UTType] {
-        var result: [UTType] = []
-        if let preferred = UTType(filenameExtension: ext) { result.append(preferred) }
-        for type in UTType.types(tag: ext, tagClass: .filenameExtension, conformingTo: nil)
-            where !result.contains(type) {
-            result.append(type)
-        }
-        return result
-    }
-
-    private static func scheme(of urlString: String) -> String? {
-        guard let range = urlString.range(of: "://") else { return nil }
-        let scheme = urlString[urlString.startIndex..<range.lowerBound]
-        return scheme.isEmpty ? nil : scheme.lowercased()
+        reconciler.resolvedType(forExtension: ext)
     }
 
     // MARK: - Menu actions
@@ -321,64 +344,8 @@ public final class AppController: NSObject, NSApplicationDelegate {
     /// referenced app/exec/browser path exists on disk. Reports the outcome in a modal
     /// alert (a user-initiated action, so blocking is appropriate — unlike hot-reload).
     @objc private func validateConfig() {
-        let result = Self.validateConfigFile(at: configURL)
+        let result = ConfigValidationReport.make(for: configURL)
         presentAlert(title: result.title, body: result.body, style: result.style)
-    }
-
-    /// Pure-ish validation summary used by the Validate Config action. Reads the file, then
-    /// classifies the outcome as valid, valid-with-missing-paths, or invalid.
-    static func validateConfigFile(at url: URL) -> (title: String, body: String, style: NSAlert.Style) {
-        let raw: String
-        do {
-            raw = try String(contentsOf: url, encoding: .utf8)
-        } catch {
-            return ("Can’t read config", "Couldn’t read \(url.path):\n\n\(error.localizedDescription)", .critical)
-        }
-        let config: RouterConfig
-        do {
-            config = try ConfigLoader.load(jsonc: raw)
-        } catch let error as ConfigError {
-            return ("Config is invalid", "\(error.message)\n\nThe previously loaded config is still active.", .critical)
-        } catch {
-            return ("Config is invalid", "\(error.localizedDescription)\n\nThe previously loaded config is still active.", .critical)
-        }
-
-        let extCount = config.extensions.count
-        let urlCount = config.urls.count
-        let summary = "\(extCount) extension\(extCount == 1 ? "" : "s"), "
-            + "\(urlCount) URL rule\(urlCount == 1 ? "" : "s")"
-            + (config.default != nil ? ", plus a default target." : ".")
-
-        let missing = missingTargetPaths(in: config)
-        if missing.isEmpty {
-            return ("Config is valid ✓",
-                    "JSONC parsed and the routing table is valid.\n\n\(summary)\n\nAll referenced apps were found on disk.",
-                    .informational)
-        }
-        let list = missing.map { "•  “\($0.name)” → \($0.path)" }.joined(separator: "\n")
-        return ("Config is valid, with warnings",
-                "JSONC parsed and the routing table is valid.\n\n\(summary)\n\n"
-                    + "⚠️ \(missing.count) referenced path\(missing.count == 1 ? "" : "s") not found on disk:\n\(list)\n\n"
-                    + "These targets will report “App not found” until the paths are corrected.",
-                .warning)
-    }
-
-    /// Every target whose primary app/exec/browser path does not exist on disk.
-    private static func missingTargetPaths(in config: RouterConfig) -> [(name: String, path: String)] {
-        var missing: [(name: String, path: String)] = []
-        func check(_ target: TargetConfig) {
-            // Expand wildcards first (Update04) so a pattern that *does* resolve to a real
-            // bundle isn't falsely reported as missing.
-            let resolved = TargetPathExpander.expand(target)
-            if let path = TargetResolver.primaryExecutablePath(for: resolved),
-               !FileManager.default.fileExists(atPath: path) {
-                missing.append((target.name, path))
-            }
-        }
-        for targets in config.extensions.values { targets.forEach(check) }
-        for rule in config.urls { rule.targets.forEach(check) }
-        if let fallback = config.default { check(fallback) }
-        return missing
     }
 
     /// Modal alert for user-initiated actions (Validate Config). Activates the accessory
@@ -441,149 +408,10 @@ public final class AppController: NSObject, NSApplicationDelegate {
 
     // MARK: - Config-driven handler reconciliation (Update02)
 
-    /// UTIs app-router must never claim, even if a config extension resolves to one. These
-    /// supertypes match huge swaths of files; declaring/registering them is exactly what
-    /// made app-router the handler for every text file (including its own config.jsonc) and
-    /// fed the focus-stealing routing loop. This denylist enforces "config extensions,
-    /// nothing else" defensively, independent of what Info.plist happens to declare.
-    /// `public.plain-text` is deliberately NOT listed: it is the concrete type of `.txt`,
-    /// claimed only when the config routes `txt`. Files that reach app-router through it
-    /// (e.g. `.log`) fall back to its recorded prior handler (see `recordedSystemHandler`).
-    private static let overBroadUTIs: Set<String> = [
-        "public.item", "public.content", "public.composite-content",
-        "public.data", "public.text",
-        "public.source-code", "public.script", "public.executable"
-    ]
-
-    /// Reconciles OS default handlers to `config` (audit H2/C1, Update02): registers the
-    /// extensions/schemes the config uses (recording each prior handler so the C1 fallback
-    /// can dispatch back to it), and restores the prior handler for any type app-router
-    /// owns that the config no longer references. Skips types already pointing at
-    /// app-router. Returns counts plus the config extensions that can't be registered
-    /// because they're outside the build-time declared set.
+    /// Reconciles OS default handlers to `config` through the serialized `HandlerReconciler` (see there for the rules).
     @discardableResult
-    func reconcileHandlers(for config: RouterConfig) async -> (registered: Int, restored: Int, failed: Int, failedTypes: [String], unsupported: [String]) {
-        let selfID = selfBundleID
-        var state = stateStore.load()
-        let (wantUTIs, primaryUTIs, unsupported) = desiredUTIs(for: config)
-        let wantSchemes = desiredSchemes(for: config)
-        var registered = 0, restored = 0
-        var failedTypes: [String] = []
-
-        // Take over newly-desired UTIs we don't already own.
-        for uti in wantUTIs {
-            let current = registry.currentDefaultHandler(forUTI: uti)
-            if current == selfID { continue }
-            if let current { state.recordUTI(uti, previous: current) }
-            do {
-                try await registry.setDefaultHandler(forUTI: uti)
-                registered += 1
-            } catch where primaryUTIs.contains(uti) {
-                failedTypes.append(uti)
-                Log.registration.error("UTI \(uti, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            } catch {
-                // A secondary type (e.g. public.markdown where .md files resolve to
-                // net.daringfireball.markdown): this extension's files still route, so
-                // there is nothing for the user to act on.
-                Log.registration.notice("secondary UTI \(uti, privacy: .public) not claimed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        // Relinquish UTIs we own but the config no longer references.
-        for (uti, previous) in state.utis where !wantUTIs.contains(uti) {
-            if registry.currentDefaultHandler(forUTI: uti) == selfID {
-                do {
-                    try await registry.restoreDefaultHandler(forUTI: uti, toBundleID: previous)
-                    restored += 1
-                } catch {
-                    failedTypes.append(uti)
-                    Log.registration.error("restore UTI \(uti, privacy: .public) → \(previous, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            state.utis[uti] = nil
-        }
-        // Take over newly-desired schemes we don't already own.
-        for scheme in wantSchemes {
-            let current = registry.currentDefaultHandler(forScheme: scheme)
-            if current == selfID { continue }
-            if let current { state.recordScheme(scheme, previous: current) }
-            do {
-                try await registry.setDefaultHandler(forScheme: scheme)
-                registered += 1
-            } catch {
-                failedTypes.append(scheme)
-                Log.registration.error("scheme \(scheme, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        // Relinquish schemes we own but the config no longer references.
-        for (scheme, previous) in state.schemes where !wantSchemes.contains(scheme) {
-            if registry.currentDefaultHandler(forScheme: scheme) == selfID {
-                do {
-                    try await registry.restoreDefaultHandler(forScheme: scheme, toBundleID: previous)
-                    restored += 1
-                } catch {
-                    failedTypes.append(scheme)
-                    Log.registration.error("restore scheme \(scheme, privacy: .public) → \(previous, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            state.schemes[scheme] = nil
-        }
-
-        stateStore.save(state)
-        return (registered, restored, failedTypes.count, failedTypes, unsupported)
-    }
-
-    /// The UTIs app-router should own for `config`: each config extension resolved to its
-    /// UTIs (see `ownedUTIs`). Info.plist declares a catch-all `public.data` document type
-    /// with `LSHandlerRank` None (Update007), so Launch Services accepts app-router as the
-    /// default for *any* concrete or dynamic (`dyn.*`) type — a config extension no longer
-    /// has to be baked into the build to be registerable.
-    /// Extensions that resolve to no UTI or only to an over-broad supertype are returned as
-    /// `unsupported` so the shell can name them.
-    /// `primary` holds each extension's first owned type — the system's preferred one, so
-    /// the type its files actually get. Only a failure to claim one of these means an
-    /// extension won't route.
-    private func desiredUTIs(for config: RouterConfig) -> (utis: Set<String>, primary: Set<String>, unsupported: [String]) {
-        let declared = Set(declaredUTIsProvider())
-        var utis = Set<String>()
-        var primary = Set<String>()
-        // A Set because config keys are case-sensitive but extensions aren't: "R" and "r"
-        // are one extension and must be reported once.
-        var unsupported = Set<String>()
-        for ext in config.extensions.keys {
-            let key = ext.lowercased()
-            let owned = Self.ownedUTIs(
-                candidates: Self.candidateTypes(forExtension: key).map(\.identifier),
-                declared: declared
-            )
-            guard let first = owned.first else {
-                unsupported.insert(key)
-                continue
-            }
-            primary.insert(first)
-            utis.formUnion(owned)
-        }
-        return (utis, primary, unsupported.sorted())
-    }
-
-    /// Which of an extension's candidate UTIs (system-preferred first) app-router claims:
-    /// the system-preferred type — the one its files actually get on this Mac, declared or
-    /// not — plus any other candidate Info.plist declares explicitly. Which of several types
-    /// a file gets (e.g. `.md` → public.markdown vs net.daringfireball.markdown) depends on
-    /// the apps installed, so declared alternates are claimed too. Undeclared alternates are
-    /// not: an extension can share a secondary type with unrelated files (e.g. `.ts` is also
-    /// an MPEG-2 transport stream). Over-broad supertypes are never claimed.
-    static func ownedUTIs(candidates: [String], declared: Set<String>) -> [String] {
-        candidates.enumerated()
-            .filter { $0.offset == 0 || declared.contains($0.element) }
-            .map(\.element)
-            .filter { !overBroadUTIs.contains($0) }
-    }
-
-    /// The URL schemes app-router should own for `config`: the declared schemes, but only
-    /// when the config actually has URL rules to route. With no `urls`, app-router does not
-    /// claim the browser role — matching "default for what the config uses, nothing else."
-    private func desiredSchemes(for config: RouterConfig) -> Set<String> {
-        config.urls.isEmpty ? [] : Set(declaredSchemesProvider())
+    func reconcileHandlers(for config: RouterConfig) async -> ReconcileResult {
+        await reconciler.reconcile(config)
     }
 
     private static func infoPlistUTIs() -> [String] {

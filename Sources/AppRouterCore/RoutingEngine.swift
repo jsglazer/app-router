@@ -115,11 +115,9 @@ public struct RoutingEngine: @unchecked Sendable {
     /// True when `raw` begins with a URL scheme followed by `://` (e.g. `https://`,
     /// `file://`, `obsidian://`). File paths never contain `://`, so this keeps
     /// classification deterministic and unambiguous.
+    /// Delegates to the shared `URLScheme` parser so the shell extracts schemes by the same rules.
     static func hasURLScheme(_ raw: String) -> Bool {
-        guard let colonSlashSlash = raw.range(of: "://") else { return false }
-        let scheme = raw[raw.startIndex..<colonSlashSlash.lowerBound]
-        guard let first = scheme.first, first.isLetter else { return false }
-        return scheme.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }
+        URLScheme.scheme(of: raw) != nil
     }
 
     /// Extracts the lowercased extension from a path using pure string scanning (no

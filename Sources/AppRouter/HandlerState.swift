@@ -37,8 +37,9 @@ public protocol HandlerStateStore {
     func save(_ state: HandlerState)
 }
 
-/// JSON-file-backed store at `~/.config/app-router/handler-state.json` (alongside the
-/// config). A missing or unreadable file is treated as empty state.
+/// JSON-file-backed store at `~/.config/app-router/handler-state.json` (alongside the config). A missing file is empty state.
+///
+/// Durability (audit 20261111, Reliability): every save is written atomically (temp file + rename) and mirrored to `handler-state.json.bak`, so an interrupted write can never leave a truncated file. If the main file still fails to read or decode, the bad copy is preserved as `handler-state.json.corrupt`, the failure is logged, and the last good `.bak` is used. Silently treating a bad file as "no prior handlers" used to make every `system: true` fallback trip the C1 loop guard.
 public final class FileHandlerStateStore: HandlerStateStore {
     private let url: URL
 
@@ -53,12 +54,27 @@ public final class FileHandlerStateStore: HandlerStateStore {
             .appendingPathComponent("handler-state.json")
     }
 
+    /// The last-good mirror written on every successful save.
+    var backupURL: URL { url.appendingPathExtension("bak") }
+    /// Where an unreadable main file is moved aside for inspection.
+    var corruptURL: URL { url.appendingPathExtension("corrupt") }
+
     public func load() -> HandlerState {
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(HandlerState.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: url.path) else { return HandlerState() }
+        do {
+            return try Self.decode(contentsOf: url)
+        } catch {
+            let reason = error.localizedDescription
+            Log.registration.error("handler-state.json unreadable (\(reason, privacy: .public)); keeping it as .corrupt, using the backup")
+            try? FileManager.default.removeItem(at: corruptURL)
+            try? FileManager.default.copyItem(at: url, to: corruptURL)
+        }
+        do {
+            return try Self.decode(contentsOf: backupURL)
+        } catch {
+            Log.registration.error("handler-state backup unavailable (\(error.localizedDescription, privacy: .public)); starting with empty state")
             return HandlerState()
         }
-        return state
     }
 
     public func save(_ state: HandlerState) {
@@ -69,9 +85,15 @@ public final class FileHandlerStateStore: HandlerStateStore {
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(state).write(to: url)
+            let data = try encoder.encode(state)
+            try data.write(to: url, options: .atomic)
+            try data.write(to: backupURL, options: .atomic)
         } catch {
             Log.registration.error("could not persist handler state: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private static func decode(contentsOf file: URL) throws -> HandlerState {
+        try JSONDecoder().decode(HandlerState.self, from: Data(contentsOf: file))
     }
 }

@@ -18,3 +18,7 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+      - name: Lint
+        run: |
+          command -v swiftlint >/dev/null || brew install swiftlint
+          swiftlint lint --quiet --reporter github-actions-logging
