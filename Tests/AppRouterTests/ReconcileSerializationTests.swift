@@ -3,7 +3,34 @@ import Testing
 @testable import AppRouter
 @testable import AppRouterCore
 
-/// Registry whose every handler change takes a while, the way a macOS approval prompt does, and that records how many changes were ever in flight at once.
+/// Holds every waiter until the test opens it, the way an approval prompt holds a handler change until the user answers.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let passThrough = lock.withLock {
+                if isOpen { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if passThrough { continuation.resume() }
+        }
+    }
+
+    func open() {
+        let pending = lock.withLock {
+            isOpen = true
+            defer { waiters = [] }
+            return waiters
+        }
+        pending.forEach { $0.resume() }
+    }
+}
+
+/// Registry whose handler changes block on a `Gate`, and that records how many changes were ever in flight at once.
 private final class SlowRegistry: HandlerRegistry, @unchecked Sendable {
     private let lock = NSLock()
     private var current: [String: String]
@@ -11,10 +38,12 @@ private final class SlowRegistry: HandlerRegistry, @unchecked Sendable {
     private var _maxInFlight = 0
     private var _calls = 0
     private let selfID: String
+    let gate = Gate()
 
-    init(current: [String: String], selfID: String) {
+    init(current: [String: String], selfID: String, startOpen: Bool = false) {
         self.current = current
         self.selfID = selfID
+        if startOpen { gate.open() }
     }
 
     var maxInFlight: Int { lock.withLock { _maxInFlight } }
@@ -29,7 +58,7 @@ private final class SlowRegistry: HandlerRegistry, @unchecked Sendable {
             _calls += 1
             _maxInFlight = max(_maxInFlight, inFlight)
         }
-        try? await Task.sleep(for: .milliseconds(60))
+        await gate.wait()
         lock.withLock {
             inFlight -= 1
             current[key] = owner
@@ -62,10 +91,8 @@ private final class CountingStateStore: HandlerStateStore, @unchecked Sendable {
         return RouterConfig(extensions: ext)
     }
 
-    private func makeController(registry: SlowRegistry, store: CountingStateStore) -> AppController {
-        AppController(
-            store: ConfigStore(initial: RouterConfig()),
-            configURL: URL(fileURLWithPath: "/tmp/app-router-test/config.jsonc"),
+    private func makeReconciler(registry: SlowRegistry, store: CountingStateStore) -> HandlerReconciler {
+        HandlerReconciler(
             registry: registry,
             stateStore: store,
             selfBundleID: selfID,
@@ -84,14 +111,19 @@ private final class CountingStateStore: HandlerStateStore, @unchecked Sendable {
     @Test func overlappingRequestsRunOneAtATimeAndCoalesce() async throws {
         let registry = SlowRegistry(current: ["public.json": "com.macromates.textmate", "public.html": "com.barebones.bbedit"], selfID: selfID)
         let store = CountingStateStore()
-        let controller = makeController(registry: registry, store: store)
+        let reconciler = makeReconciler(registry: registry, store: store)
 
-        // Pass A starts and suspends inside its first (slow) handler change…
-        let first = Task { await controller.reconcileHandlers(for: config(["json"])) }
+        // Pass A starts and suspends inside its first handler change (the prompt is up)…
+        let first = Task { await reconciler.reconcile(config(["json"])) }
         try await waitUntil { registry.calls > 0 }
-        // …while launch, a hot-reload and the menu action all ask for more.
-        let second = Task { await controller.reconcileHandlers(for: config(["html"])) }
-        let third = Task { await controller.reconcileHandlers(for: config(["json", "html"])) }
+        // …while a hot-reload and the menu action both ask for more.
+        let second = Task { await reconciler.reconcile(config(["html"])) }
+        try await waitUntil { reconciler.queuedRequestCount == 1 }
+        let third = Task { await reconciler.reconcile(config(["json", "html"])) }
+        try await waitUntil { reconciler.queuedRequestCount == 2 }
+        // Still only A's one change has started: nothing ran alongside it.
+        #expect(registry.calls == 1)
+        registry.gate.open()
 
         let resultA = await first.value
         let resultB = await second.value
@@ -108,12 +140,12 @@ private final class CountingStateStore: HandlerStateStore, @unchecked Sendable {
     }
 
     @Test func laterRequestAfterCompletionRunsNormally() async {
-        let registry = SlowRegistry(current: ["public.json": "com.macromates.textmate"], selfID: selfID)
+        let registry = SlowRegistry(current: ["public.json": "com.macromates.textmate"], selfID: selfID, startOpen: true)
         let store = CountingStateStore()
-        let controller = makeController(registry: registry, store: store)
+        let reconciler = makeReconciler(registry: registry, store: store)
 
-        _ = await controller.reconcileHandlers(for: config(["json"]))
-        let again = await controller.reconcileHandlers(for: config(["json"]))
+        _ = await reconciler.reconcile(config(["json"]))
+        let again = await reconciler.reconcile(config(["json"]))
 
         #expect(store.loads == 2)
         #expect(again.registered == 0) // already owned

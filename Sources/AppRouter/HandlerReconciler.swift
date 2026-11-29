@@ -27,6 +27,9 @@ final class HandlerReconciler {
     private var pendingConfig: RouterConfig?
     private var pendingWaiters: [CheckedContinuation<ReconcileResult, Never>] = []
 
+    /// How many callers are waiting for the coalesced follow-up pass (for tests).
+    var queuedRequestCount: Int { pendingWaiters.count }
+
     init(
         registry: HandlerRegistry,
         stateStore: HandlerStateStore,
