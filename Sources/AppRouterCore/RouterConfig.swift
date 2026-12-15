@@ -62,7 +62,8 @@ public struct URLRule: Codable, Equatable, Sendable {
 
 /// The whole router configuration, decoded from the JSONC file.
 public struct RouterConfig: Codable, Equatable, Sendable {
-    /// Lowercased-extension → ordered candidate targets (e.g. `"md"`).
+    /// Lowercased-extension → ordered candidate targets (e.g. `"md"`). Grouped keys in the file
+    /// (`"md","txt": […]`) are already expanded to one entry per extension here.
     public var extensions: [String: [TargetConfig]]
     /// URL rules evaluated top-to-bottom; every matching rule contributes its targets.
     public var urls: [URLRule]
@@ -86,7 +87,8 @@ public struct RouterConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.extensions = try c.decodeIfPresent([String: [TargetConfig]].self, forKey: .extensions) ?? [:]
+        let grouped = try c.decodeIfPresent([String: [TargetConfig]].self, forKey: .extensions) ?? [:]
+        self.extensions = try ExtensionKeyGroups.expand(grouped)
         self.urls = try c.decodeIfPresent([URLRule].self, forKey: .urls) ?? []
         self.default = try c.decodeIfPresent(TargetConfig.self, forKey: .default)
     }

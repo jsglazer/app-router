@@ -34,13 +34,27 @@ public final class PopupPanel: NSPanel {
     /// second `close()` + `onSelect(nil)`. First finisher wins; the rest are no-ops.
     private var didFinish = false
 
-    public init(targets: [TargetConfig], at origin: NSPoint, onSelect: @escaping (TargetConfig?) -> Void) {
+    /// Height of the strip under the rows that holds the version number (Update009).
+    private static let footerHeight: CGFloat = 16
+
+    /// The running app's version, or `nil` when there is no bundle (a bare `swift build` binary).
+    public static var bundleVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
+    /// - Parameter version: shown at the bottom right; `nil` leaves the footer out.
+    public init(
+        targets: [TargetConfig],
+        at origin: NSPoint,
+        version: String? = PopupPanel.bundleVersion,
+        onSelect: @escaping (TargetConfig?) -> Void
+    ) {
         self.targets = targets
         self.onSelect = onSelect
 
         let rowHeight: CGFloat = 28
         let width: CGFloat = 320
-        let height = rowHeight * CGFloat(targets.count) + 8
+        let height = rowHeight * CGFloat(targets.count) + 8 + (version == nil ? 0 : Self.footerHeight)
         let frame = Self.clampedFrame(at: origin, width: width, height: height)
 
         super.init(
@@ -63,7 +77,7 @@ public final class PopupPanel: NSPanel {
         hasShadow = true
         becomesKeyOnlyIfNeeded = false
 
-        buildContent(rowHeight: rowHeight, width: width)
+        buildContent(rowHeight: rowHeight, width: width, version: version)
         refreshHighlight()
     }
 
@@ -84,7 +98,7 @@ public final class PopupPanel: NSPanel {
 
     public override var canBecomeKey: Bool { true }
 
-    private func buildContent(rowHeight: CGFloat, width: CGFloat) {
+    private func buildContent(rowHeight: CGFloat, width: CGFloat, version: String?) {
         let container = NSVisualEffectView(frame: contentView?.bounds ?? .zero)
         container.autoresizingMask = [.width, .height]
         container.material = .menu
@@ -101,6 +115,15 @@ public final class PopupPanel: NSPanel {
             row.onHover = { [weak self] in self?.setHighlight(index) }
             container.addSubview(row)
             rows.append(row)
+        }
+
+        if let version {
+            let footer = NSTextField(labelWithString: "v\(version)")
+            footer.frame = NSRect(x: 12, y: 3, width: width - 24, height: Self.footerHeight)
+            footer.font = .menuFont(ofSize: 10)
+            footer.textColor = .secondaryLabelColor
+            footer.alignment = .right
+            container.addSubview(footer)
         }
         contentView = container
     }

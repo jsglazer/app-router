@@ -77,6 +77,7 @@ public enum ConfigBootstrap {
     // Edit and save; the app validates and hot-reloads automatically.
     {
       // File extension -> ordered candidate apps. Two or more => cursor popup.
+      // One entry can cover several extensions: "md","txt","sh": [ ... ]
       "extensions": {
         "md": [
           { "name": "mdView",       "app": "/Applications/mdView.app" },

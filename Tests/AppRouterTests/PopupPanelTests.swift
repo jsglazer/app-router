@@ -43,4 +43,27 @@ import Testing
         #expect(collector.values.count == 1)
         #expect(collector.values.first! == nil)
     }
+
+    // Update009: the version sits at the bottom right, below the last row and inside the panel.
+    @Test func showsVersionAtBottomRight() throws {
+        _ = NSApplication.shared
+        let panel = PopupPanel(targets: targets, at: NSPoint(x: 100, y: 400), version: "9.8.7") { _ in }
+        let content = try #require(panel.contentView)
+        let footer = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
+        let rows = content.subviews.filter { !($0 is NSTextField) }
+
+        #expect(footer.stringValue == "v9.8.7")
+        #expect(footer.alignment == .right)
+        #expect(rows.count == targets.count)
+        #expect(content.bounds.contains(footer.frame))
+        #expect(rows.allSatisfy { !$0.frame.intersects(footer.frame) })
+    }
+
+    @Test func omitsFooterWithoutVersion() throws {
+        _ = NSApplication.shared
+        let panel = PopupPanel(targets: targets, at: NSPoint(x: 100, y: 400), version: nil) { _ in }
+        let content = try #require(panel.contentView)
+        #expect(content.subviews.count == targets.count)
+        #expect(content.bounds.height == 64)
+    }
 }

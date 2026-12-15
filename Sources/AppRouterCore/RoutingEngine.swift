@@ -44,9 +44,10 @@ public struct RoutingEngine: @unchecked Sendable {
 
     public init(config: RouterConfig) {
         self.config = config
-        // Normalise extension keys to lowercase once for case-insensitive lookup.
+        // Normalise extension keys to lowercase once for case-insensitive lookup. Sorted so that when a config
+        // has both "R" and "r" the lowercase entry always wins, instead of whichever the dictionary yields last.
         var lookup: [String: [TargetConfig]] = [:]
-        for (ext, targets) in config.extensions {
+        for (ext, targets) in config.extensions.sorted(by: { $0.key < $1.key }) {
             lookup[ext.lowercased()] = targets
         }
         self.extensionLookup = lookup
