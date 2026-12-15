@@ -8,10 +8,10 @@ No settings GUI, no background bloat. The entire configuration is one hot-reload
 
 ## Features
 
-- **Extension routing** — map a file extension to one or more apps or shell executables.
+- **Extension routing** — map a file extension, or several at once, to one or more apps or shell executables.
 - **URL routing** — route URLs to a browser or a specific Chrome/Chromium profile using regex rules. A plain browser target opens the URL in the **already-running** instance instead of spawning a fresh copy.
 - **Wildcard app paths** — a target's `app`/`exec`/`browser`/`bin` path may contain a glob (`*`, `?`, `[…]`), so an app whose bundle name embeds a fast-moving version — `texstudio-4.9.5-osx-m1.app` — keeps routing across updates via a pattern like `/Applications/texstudio-*.app`. The pattern is resolved against the filesystem at launch; if several matching versions are present, the most recently modified wins.
-- **Cursor popup selector** — appears only when two or more targets match; mouse, ↑/↓ navigation, and 1–9 direct selection, all handled locally (no Accessibility permission required). Opening several such files at once (e.g. selecting three `.md` files and pressing ⌘O) shows one popup at a time, in order — each file gets its own choice, and cancelling one moves on to the next.
+- **Cursor popup selector** — appears only when two or more targets match; mouse, ↑/↓ navigation, and 1–9 direct selection, all handled locally (no Accessibility permission required). Opening several such files at once (e.g. selecting three `.md` files and pressing ⌘O) shows one popup at a time, in order — each file gets its own choice, and cancelling one moves on to the next. The app's version number is shown at the bottom right.
 - **JSONC config** — comments allowed; validated and **hot-reloaded** on save.
 - **Atomic reloads** — a bad edit is rejected as a whole and the last-known-good config stays active, so a typo never breaks routing. The file watcher survives atomic/editor "save-as-replace" writes (vim, most editors) and coalesces a burst of save events into a single reload. If `config.jsonc` disappears for longer (a sync tool, a `git checkout` of your dotfiles, a delete and recreate), the watcher watches the config folder and reloads as soon as the file comes back; meanwhile the menu-bar item shows `⇄⚠︎` with a message, and the last loaded config stays active.
 - **Non-blocking errors** — reload and startup config failures surface through the menu-bar item (and a notification), never a modal that seizes the app.
@@ -127,6 +127,11 @@ The config is JSONC (JSON with `//` and `/* */` comments). Comment delimiters in
       { "name": "mdView",       "app": "/Applications/mdView.app" },
       { "name": "Sublime Text", "app": "/Applications/Sublime Text.app" }
     ],
+    // One entry can cover several extensions.
+    "txt","json","css": [
+      { "name": "Sublime Text", "app": "/Applications/Sublime Text.app" },
+      { "name": "TextEdit",     "app": "/System/Applications/TextEdit.app" }
+    ],
     "sh": [
       { "name": "Run",          "exec": "/usr/local/bin/handle", "args": ["--verbose"] }
     ],
@@ -150,6 +155,15 @@ The config is JSONC (JSON with `//` and `/* */` comments). Comment delimiters in
   "default": { "name": "System Default", "system": true }
 }
 ```
+
+### Several extensions, one set of apps
+
+An `extensions` entry can name more than one extension. Both spellings do the same thing:
+
+- `"md","txt","sh": [ … ]` — a list of quoted extensions. This is an app-router addition to JSONC, so an editor that checks JSON syntax will flag it.
+- `"md, txt, sh": [ … ]` — one comma-separated key, which is valid JSON.
+
+Each extension may appear only once; repeating it in a second group is reported as a config error. Matching ignores case, so `"r"` covers `.r` and `.R`. If a config has both `"R"` and `"r"`, the lowercase entry is used.
 
 ### Target kinds
 
