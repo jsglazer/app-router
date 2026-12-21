@@ -124,7 +124,7 @@ The config is JSONC (JSON with `//` and `/* */` comments). Comment delimiters in
   // File extension -> ordered candidate targets. Two or more => cursor popup.
   "extensions": {
     "md": [
-      { "name": "mdView",       "app": "/Applications/mdView.app" },
+      { "name": "DevMarkdown",  "app": "/Applications/DevMarkdown.app" },
       { "name": "Sublime Text", "app": "/Applications/Sublime Text.app" }
     ],
     // One entry can cover several extensions.

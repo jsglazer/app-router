@@ -80,7 +80,7 @@ public enum ConfigBootstrap {
       // One entry can cover several extensions: "md","txt","sh": [ ... ]
       "extensions": {
         "md": [
-          { "name": "mdView",       "app": "/Applications/mdView.app" },
+          { "name": "DevMarkdown",  "app": "/Applications/DevMarkdown.app" },
           { "name": "Sublime Text", "app": "/Applications/Sublime Text.app" },
           { "name": "TextEdit",     "app": "/System/Applications/TextEdit.app" }
         ]

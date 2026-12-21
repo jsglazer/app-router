@@ -6,13 +6,13 @@ import Testing
     @Test func acceptsWellFormedConfig() throws {
         let jsonc = """
         {
-          "extensions": { "md": [ { "name": "mdView", "app": "/Applications/mdView.app" } ] },
+          "extensions": { "md": [ { "name": "DevMarkdown", "app": "/Applications/DevMarkdown.app" } ] },
           "urls": [ { "match": "github\\\\.com", "targets": [ { "name": "Chrome", "browser": "/Applications/Google Chrome.app", "profile": "Default" } ] } ],
           "default": { "name": "System", "system": true }
         }
         """
         let config = try ConfigLoader.load(jsonc: jsonc)
-        #expect(config.extensions["md"]?.first?.name == "mdView")
+        #expect(config.extensions["md"]?.first?.name == "DevMarkdown")
         #expect(config.urls.first?.match == #"github\.com"#)
         #expect(config.default?.system == true)
     }

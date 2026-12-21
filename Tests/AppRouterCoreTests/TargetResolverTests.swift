@@ -5,9 +5,9 @@ import Testing
 @Suite struct TargetResolverTests {
 
     @Test func appTargetUsesOpenDashA() {
-        let t = TargetConfig(name: "mdView", app: "/Applications/mdView.app")
+        let t = TargetConfig(name: "DevMarkdown", app: "/Applications/DevMarkdown.app")
         let argv = TargetResolver.argv(for: t, input: "/x/note.md")
-        #expect(argv == ["/usr/bin/open", "-a", "/Applications/mdView.app", "/x/note.md"])
+        #expect(argv == ["/usr/bin/open", "-a", "/Applications/DevMarkdown.app", "/x/note.md"])
     }
 
     @Test func systemTargetDefersToOpen() {
@@ -95,7 +95,7 @@ import Testing
     // Injection safety: a malicious-looking input is never split or interpreted; it is a
     // single discrete argv element.
     @Test func inputWithShellMetacharsStaysOneArgument() {
-        let t = TargetConfig(name: "mdView", app: "/A.app")
+        let t = TargetConfig(name: "DevMarkdown", app: "/A.app")
         let nasty = "/x/note.md; rm -rf ~ && echo pwned"
         let argv = TargetResolver.argv(for: t, input: nasty)
         #expect(argv.last == nasty)
@@ -109,8 +109,8 @@ import Testing
     }
 
     @Test func primaryPathForAppIsTheBundle() {
-        let t = TargetConfig(name: "mdView", app: "/Applications/mdView.app")
-        #expect(TargetResolver.primaryExecutablePath(for: t) == "/Applications/mdView.app")
+        let t = TargetConfig(name: "DevMarkdown", app: "/Applications/DevMarkdown.app")
+        #expect(TargetResolver.primaryExecutablePath(for: t) == "/Applications/DevMarkdown.app")
     }
 
     @Test func primaryPathForExecIsTheExecutable() {

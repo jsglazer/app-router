@@ -46,12 +46,12 @@ import Testing
     }
 
     @Test func exactlyOneMatchIsSingle() {
-        let config = RouterConfig(extensions: ["md": [TargetConfig(name: "mdView", app: "/A.app")]])
+        let config = RouterConfig(extensions: ["md": [TargetConfig(name: "DevMarkdown", app: "/A.app")]])
         let result = engine(config).resolve("/x/file.md")
         guard case .single(let target, _) = result else {
             Issue.record("expected .single, got \(result)"); return
         }
-        #expect(target.name == "mdView")
+        #expect(target.name == "DevMarkdown")
     }
 
     @Test func twoOrMoreMatchesIsMultiple() {

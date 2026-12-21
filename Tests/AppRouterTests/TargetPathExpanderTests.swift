@@ -23,8 +23,8 @@ import Testing
     }
 
     @Test func nonWildcardPathPassesThrough() {
-        #expect(TargetPathExpander.resolve("/Applications/mdView.app") == "/Applications/mdView.app")
-        #expect(!TargetPathExpander.isWildcard("/Applications/mdView.app"))
+        #expect(TargetPathExpander.resolve("/Applications/DevMarkdown.app") == "/Applications/DevMarkdown.app")
+        #expect(!TargetPathExpander.isWildcard("/Applications/DevMarkdown.app"))
         #expect(TargetPathExpander.isWildcard("/Applications/texstudio-*.app"))
     }
 
