@@ -121,6 +121,13 @@ public final class AppController: NSObject, NSApplicationDelegate {
         // targeting self left the item permanently disabled (greyed out).
         let quit = menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
+        // Version line at the bottom of the menu, same source as the chooser popup's footer.
+        if let version = PopupPanel.bundleVersion {
+            menu.addItem(.separator())
+            let versionItem = NSMenuItem(title: "Version \(version)", action: nil, keyEquivalent: "")
+            versionItem.isEnabled = false
+            menu.addItem(versionItem)
+        }
         item.menu = menu
         statusItem = item
         statusMenuItem = status
